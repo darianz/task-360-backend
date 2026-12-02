@@ -7,7 +7,7 @@ quota for each user, and exposes current usage and storage readiness.
 
 The detailed design and implementation plan are in:
 
-- [`docs/AI_Usage_Metering_and_Quota_Design_v5.md`](docs/AI_Usage_Metering_and_Quota_Design_v5.md)
+- [`docs/AI_Usage_Metering_and_Quota_Design.md`](docs/AI_Usage_Metering_and_Quota_Design.md)
 - [`docs/AI_Usage_Metering_Implementation_Plan.md`](docs/AI_Usage_Metering_Implementation_Plan.md)
 
 ## Charging contract

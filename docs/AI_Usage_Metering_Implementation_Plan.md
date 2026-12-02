@@ -1,7 +1,7 @@
 # AI Usage Metering and Quota — Implementation Plan
 
 This plan implements Part B of Task 1 based on
-`AI_Usage_Metering_and_Quota_Design_v5.md`. The result is a small local
+`AI_Usage_Metering_and_Quota_Design.md`. The result is a small local
 FastAPI service backed by SQLite.
 
 ## 1. Scope
@@ -61,7 +61,7 @@ Task_360/
 │   ├── test_failures.py
 │   └── test_seeded_api.py
 ├── docs/
-│   ├── AI_Usage_Metering_and_Quota_Design_v5.md
+│   ├── AI_Usage_Metering_and_Quota_Design.md
 │   ├── AI_Usage_Metering_Implementation_Plan.md
 │   ├── AI_Usage_Metering_Tests.md
 │   └── AI_TOOL_USAGE.md

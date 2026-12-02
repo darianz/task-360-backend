@@ -1,15 +1,25 @@
-# AI Usage Metering and Quota
+# AI Usage Metering and Quota — Design
 
-> **Superseded.** The current implementation-aligned specification is
-> [AI_Usage_Metering_and_Quota_Design_v5.md](AI_Usage_Metering_and_Quota_Design_v5.md).
+**TL;DR.** Every admitted AI request consumes one credit. The quota check, the charge, and its usage evidence commit in one serialized database transaction before execution starts. A later execution failure still costs that credit. Validation failures and quota rejections cost nothing, create no request, and leave the client key reusable. Retrying the same user, key, and exact prompt returns the recorded outcome and adds neither a charge nor an execution.
 
-**Charging rule.** One distinct, valid AI request consumes one credit when the API durably accepts it. A later execution failure still costs one credit. Validation failures, quota rejections, and retries of an accepted request cost zero additional credits. Each user receives an independent allowance of X credits per UTC calendar day.
+This document specifies behavior. Technology choices, startup commands, and test commands are in [AI_Usage_Metering_Implementation_Plan.md](AI_Usage_Metering_Implementation_Plan.md). The suite is explained in [AI_Usage_Metering_Tests.md](AI_Usage_Metering_Tests.md).
 
-This document specifies behavior only. Technology choices, storage configuration, startup commands, and test commands are in [AI_Usage_Metering_Implementation_Plan.md](AI_Usage_Metering_Implementation_Plan.md).
+## Invariants and assumptions
+
+1. Consumed credits never exceed the limit in force, under any concurrency.
+2. Every consumed credit has exactly one durable, immutable usage event, suitable for billing, audit, and a dispute.
+3. A client retry is always safe: the same idempotency key returns the recorded outcome and adds zero charges and zero executions.
+4. A rejection is not an admission. It costs zero, creates no request, and leaves the client key reusable.
+
+The brief says every request uses one credit. This design charges one distinct, valid request when the API durably accepts it. A service-side execution failure does not reverse that charge. Section 7 weighs the fairness alternative.
+
+The period is a fixed UTC calendar day. It includes its start, excludes its end, needs no reset job, and maps to a billing cycle. Every user gets the same configurable, nonnegative daily allowance X. `0` is valid and rejects every new request. A negative or noninteger X prevents startup. A per-user limit would be another column and would not change the algorithm.
+
+Authentication, a live provider, billing export, sliding-window quotas, multi-host failover, and automatic refunds are non-goals. Section 6 is the upgrade path. The money path stays small enough to check.
 
 ## 1. Architecture and request flow
 
-One API service owns admission, invokes the AI execution component, and exposes usage. A durable database stores all persistent state. Only the handler that commits a new admission may start execution.
+One API owns admission, execution, usage, and readiness. Only the handler that commits a new admission may start execution. Execution waits a random 100–500 ms and fails about 10% of the time, and it starts only after the admission transaction closes.
 
 ```mermaid
 sequenceDiagram
@@ -17,150 +27,141 @@ sequenceDiagram
     participant A as API
     participant D as Database
     participant E as AI execution
-    C->>A: Submit prompt and request key
+    C->>A: Submit prompt and key
     alt Invalid submission
-        A->>D: Append 422 rejection audit
-        A-->>C: Standard validation response
+        A->>D: Best-effort 422 audit
+        A-->>C: 422
     else Valid submission
-    A->>D: Check key and quota in one write transaction
-    alt Existing key
-        D-->>A: Existing request
-        A-->>C: Replay or conflict
-    else Exhausted quota
-        A->>D: Append 429 rejection audit and commit
-        A-->>C: Quota rejection
-    else New request with capacity
-        A->>D: Insert request and one usage event, then commit
-        A->>E: Execute after commit
-        E-->>A: Result or execution failure
-        A->>D: Save execution outcome
-        A-->>C: Return recorded outcome
-    end
+        A->>D: One serialized admission transaction
+        alt Known key
+            A-->>C: Replay or 409
+        else Quota exhausted
+            A->>D: Commit 429 audit
+            A-->>C: 429
+        else Capacity remains
+            A->>D: Commit request and one charge
+            A->>E: Execute after commit
+            A->>D: Save outcome
+            A-->>C: Recorded outcome
+        end
     end
 ```
 
-### Required endpoint 1 — submit an AI request for a user
+A `422` audit sits outside admission. If that write fails, the validation response still stands and no ledger row is required. A `429` audit commits with the quota decision. If it cannot commit, the client receives `503` and no decision is published.
 
-`POST /users/{user_id}/requests` accepts a nonblank prompt. For a new request within quota, the handler records one credit in the database, commits, then runs execution once. Execution waits a random 100–500 ms and has a 10% chance of failure.
+### Submit an AI request
 
-```http
-POST /users/user-42/requests HTTP/1.1
-Content-Type: application/json
-Idempotency-Key: demo-1
+`POST /users/{user_id}/requests` requires a nonblank `Idempotency-Key` header and a nonblank JSON prompt. Whitespace-only values are blank. A nonblank prompt is fingerprinted as the SHA-256 of its exact UTF-8 bytes, including surrounding spaces. The raw prompt is not stored.
 
-{"prompt":"Say hello."}
-```
+| Status | Result |
+|---:|---|
+| `200` | Stored success, replayed success, or derived `outcome_unknown` |
+| `202` | Matching request still `accepted`, within 30 seconds of admission |
+| `409` | Same user and key, different prompt. No committed write |
+| `422` | Invalid input. Best-effort rejection audit, no charge, key reusable |
+| `429` | New request at quota. Audit committed; no request, usage event, or execution |
+| `500` | Recorded execution failure: original request ID, `state: "failed"`, `charged: true` |
+| `503` | Admission storage or the outcome write failed. Retry the same key; no second charge |
 
-Example response on success (`200 OK`)
+Success:
 
 ```json
 {"request_id":"r-001","state":"succeeded","charged":true,"result":"Hello!"}
 ```
 
-An execution failure returns `500` with the original request ID, `state: "failed"`, and `charged: true`. At quota, a new request returns `429` without a request row, usage event, or execution. The quota decision appends a separate rejection audit record in the admission transaction.
+An exact replay returns the recorded state even at quota, and it never restarts execution.
 
-### Required endpoint 2 — read current usage and remaining credits
+### Read current usage
 
-`GET /users/{user_id}/usage` takes no request body and consumes zero credits. It reads the current UTC period, its limit, and the user’s charge count in one snapshot. With a limit of 10, after the admission above, `GET /users/user-42/usage` returns the following `200 OK` response.
+`GET /users/{user_id}/usage` consumes zero credits, but it is not a lock-free read. The handler samples the current UTC day, then takes the admission write transaction, creates that day's limit if the snapshot is absent, and counts the user's charges. The insert changes a row only on the day's first successful access, whether that access is this read or an admission. A fresh user therefore receives the full allowance, and that read freezes X. Restarting with a new X leaves the stored day intact.
 
 ```json
 {"user_id":"user-42","period_start":"2026-12-02T00:00:00Z",
  "period_end":"2026-12-03T00:00:00Z","limit":10,"consumed":1,"remaining":9}
 ```
 
-A user with no activity returns `consumed: 0` and the full allowance. Both operations and their response examples are published in the API documentation.
+`remaining = max(limit − consumed, 0)`. The floor matters only if stored data already violates the first invariant. Storage failure returns `503` and creates no charge. The response does not mention an idempotency key, because the read has no request to retry.
 
-### Readiness endpoint
+### Check readiness
 
-`GET /health` consumes zero credits. It returns `200` with API and database
-status set to `ok` only when the service can query all required SQLite tables.
-If storage is unavailable, it returns `503` without exposing a path or
-exception detail.
+`GET /health` consumes zero credits and writes no business data. It returns `200` with `{"status":"ok","database":"ok"}` only when `quota_days`, `requests`, `usage_events`, and `rejection_events` are present. Otherwise it returns `503` with `{"detail":"database unavailable"}`, without a path, exception text, charge, or audit row.
 
-## 2. Data model and audit evidence
+## 2. Data model
 
-| Record | Fields and purpose |
+| Record | Contract |
 |---|---|
-| Quota day | UTC day (unique identifier) and nonnegative limit. One shared policy snapshot per day gives all users the same X, including users who first arrive after a restart. |
-| Request | Request ID (unique identifier), user ID, client key, a fingerprint of the exact prompt, quota day, execution state, and a replayable result or error. The pair `(user_id, client_key)` is unique across days. Lookups by `(user_id, quota_day)` support metering. |
-| Usage event | Request ID (unique identifier and reference to the request), UTC acceptance timestamp, and `credits` constrained to 1. Each admission inserts one immutable charge. The service only reads or appends evidence. |
-| Rejection event | Rejection ID, UTC occurrence time, status and stable reason codes, optional sanitized request identity and prompt SHA-256, and quota policy details for `429`. Rows are append-only. They are not accepted requests, do not reference request rows, and do not reserve `(user_id, client_key)`. |
+| Quota day | Unique UTC day and nonnegative limit. One snapshot gives every user the same X, including a user first seen after a restart. |
+| Request | Unique request ID, user, client key, exact-prompt fingerprint, quota day, and replayable result or error. `(user_id, client_key)` is unique across days. Stored states are `accepted`, `succeeded`, and `failed`. |
+| Usage event | One row per request, acceptance time, and `credits` constrained to 1. The database rejects updates and deletes. A charge cannot exist without its request. |
+| Rejection event | Append-only `422` or `429` audit with a stable reason. Identity and a 64-character prompt hash are stored only for nonblank submitted values. A `429` requires user, key, hash, quota day, limit, and consumed count. A `422` leaves untrusted values null and never stores limit or consumed. It neither references a request nor reserves a key. |
 
-For a dispute, the user and client key identify an accepted request. Its usage
-event shows when the credit was consumed. Its quota day identifies the limit in
-force. A rejection event records only `422` validation attempts or `429` quota
-decisions. Validation rows omit values that are missing, blank, or not
-trustworthy; quota rows include the user, key, prompt hash, quota day, limit,
-and consumed count. Raw prompt text is never stored in either ledger. A request
-stores a fingerprint and a replayable execution result or error. A real
-provider result may contain prompt-derived information and would require an
-explicit retention, encryption, and redaction policy. This exercise retains all
-accepted requests so an accepted key can still be recognized.
+`outcome_unknown` is derived while reading. The stored row stays `accepted` until a terminal result is written. For a dispute, the user and key identify the request, the usage event shows when the credit was consumed, and the quota day shows the limit then in force. A rejection records only a validation attempt or a quota decision. Records are retained so an old key is always recognized. A real provider result may contain prompt-derived information and would need a retention, encryption, and redaction policy.
 
 ## 3. Quota enforcement
 
-The database must enforce referential integrity, and a commit is acknowledged only after the charge is durable. The admission decision runs in one atomic write transaction that is serialized with other admissions before the decision is made. Read the UTC clock after that serialization is in place. The transaction has three steps.
+Referential integrity is enforced by the database, and the commit is acknowledged only after the charge is durable. Admission takes the single SQLite write lock with `BEGIN IMMEDIATE` before reading the decision, so it is serialized with every other admission and usage read. There is no application lock. The UTC clock is read only after the lock is held, so two admissions that straddle midnight cannot both use the old day.
 
-1. Look up the user and key. An exact replay returns the recorded state, even at quota. A changed prompt under the same key returns `409`.
-2. Load the daily limit. Count that user’s usage events for the day. At `consumed >= X`, append a `429` rejection event with the decision inputs, commit the transaction, and return `429`. Do not insert a request or usage event.
-3. Insert the request in `accepted` state and its usage event. Commit both, then run execution outside the transaction. If either insert fails, both roll back.
+Validation comes first and does not open this transaction. Admission then has three steps.
 
-With 9 of 10 credits consumed, the first writer can commit the tenth charge. The next writer sees 10 and records its rejection without consuming the key. Both endpoints use the same formula, **remaining = limit − consumed**.
+1. Look up the user and key. An exact match replays, even at quota. A different prompt returns `409` and commits nothing.
+2. Load or create the daily limit and count that user's usage events. At `consumed >= X`, append the `429` audit, commit, and return `429` without a request, usage event, or execution.
+3. Insert the request as `accepted` and its one-credit event. If either insert fails, both roll back and execution never starts.
 
-## 4. Edge cases and acceptance tests
+With 9 of 10 credits consumed, two concurrent new keys cannot both commit. The first writes the tenth charge. The second sees 10, records one rejection, and leaves its key reusable. Admission and usage use the same remaining balance.
 
-| Case | Expected behavior |
+## 4. Edge cases
+
+| Case | Handling |
 |---|---|
-| Two keys race for the final credit | One admission, one `429` rejection event, one usage event, and one execution. Test through two concurrent clients against the same database. |
-| Two callers submit the same key and prompt | While the first call runs, the duplicate gets `202`. After completion it gets the stored outcome. Total charges and executions both remain one. |
-| Key reuse and user isolation | Changed input with the same key returns `409`. Identical input with a fresh key is a new operation. Different users may use the same key. |
-| Invalid input or limits | Missing key or blank prompt returns `422` and one sanitized rejection event. X = 0 returns `429` and records the quota policy. Neither case creates a request or usage event. Negative or noninteger X prevents startup. |
-| Rejected idempotency key | A key appearing only in the rejection ledger remains reusable. A later valid submission can be admitted when quota is available. |
-| Midnight or configuration change | Periods include their start and exclude their end. A cross-midnight completion or replay belongs to its original admission day. Persist the daily limit at startup or first access after rollover. Restarting with a new X leaves the existing day intact. |
-| Failure or client disconnect | An accepted execution failure returns `500` with `charged: true`. Losing the response never authorizes another execution under the same key. |
-| Readiness | `GET /health` returns `200` only when every required table is queryable; storage failure returns a sanitized `503`. It never charges or creates audit rows. |
+| Two keys race for the final credit | One admission, one `429` audit, one charge, one execution |
+| Same key and prompt twice | In flight: `202`. After completion: the stored outcome. Charges and executions stay at one |
+| Same key, different prompt | `409`, nothing committed. No rejection row: the existing request row is itself the evidence of the conflict |
+| Fresh key, same prompt | A new operation and a new charge. Different users may reuse the same key text |
+| Invalid input | `422` with a sanitized best-effort audit, no charge, key reusable — the response stands even when the audit write fails |
+| Limit configuration | X = 0 rejects every new request and records the policy. Negative or noninteger X prevents startup |
+| Previously rejected key | A key seen only in the rejection ledger stays admissible later, when quota allows |
+| Midnight | The clock is read under the write lock. A cross-midnight completion or replay belongs to its admission day |
+| Restart with a new X | The stored day's snapshot wins. The new X applies from the next day's first access |
+| Execution failure or lost response | `500` with `charged: true`. A lost response never authorizes a second execution under that key |
+| Evidence insert fails | Request and charge roll back together. Execution never starts on an uncharged request |
+| Outcome write fails | `503`; the admission and charge survive. Nothing retries the write — see section 5 |
+| Lock timeout or storage down | Sanitized `503`, no charge, no rejection row: a timeout is not a quota decision |
+
+Every row is exercised by the suite against isolated temporary databases with a controlled clock and controlled execution outcomes. The case-to-test mapping is in [AI_Usage_Metering_Tests.md](AI_Usage_Metering_Tests.md).
 
 ## 5. Failure handling
 
-```mermaid
-stateDiagram-v2
-    [*] --> Accepted: Admission and charge commit
-    Accepted --> Succeeded: Result recorded
-    Accepted --> Failed: Execution error recorded
-    Accepted --> OutcomeUnknown: No outcome by deadline
-    OutcomeUnknown --> Succeeded: Late result recorded
-    OutcomeUnknown --> Failed: Late error recorded
-```
+If the process dies after admission, the charge survives even when execution never started. A replay is `202` with state `accepted` for up to 30 seconds. After that it is `200` with `outcome_unknown`, the original request ID, and the charge. A late success or failure supersedes that derived status. Replays never restart execution. When the outcome write itself fails, nothing retries it: that request remains `outcome_unknown` by design, because the charge — not the outcome — is the billing evidence, and a reconciliation pass can settle it later.
 
-**Unknown outcome.** If the process dies after admission, the charge survives even if execution never started. On replay, report `202 accepted` for up to 30 seconds after admission. Beyond that deadline, return `200 outcome_unknown` with the original request ID and charge. This status is derived at read time. A late terminal result supersedes it. Replays never restart execution.
+The service fails closed. It waits at most one second for the database, then returns `503`. Admission and outcome-write failures tell the client to retry the same key. Usage and readiness failures do not. A lock timeout is not a quota decision and writes no rejection. If a commit acknowledgement is lost, the retry looks up the key before doing new work. If saving the outcome fails, the admission and its billing evidence remain. A local buffer that accepts work while storage is down is rejected: the ledger would no longer be provable.
 
-**Unavailable storage.** Limit the wait for database availability to one second. On timeout or storage failure, return `503` and tell the client to reuse its key. If commit acknowledgement is lost, the charge may already exist. A retry looks up the key before doing more work. If saving the execution outcome fails, the original admission and billing evidence survive.
+Validation is the exception to fail-closed auditing. A malformed submission still returns `422` when its audit cannot be stored. Quota rejection does not get that exception, because its audit is inside the decision transaction.
 
-## 6. Scaling and availability
+## 6. Scaling
 
-On one host, API workers share one database. Concurrent reads are allowed, while admissions are serialized so only one writer decides quota at a time. Keep execution outside transactions and monitor waits for the write lock. The host and storage remain single points of failure. Separate databases on separate hosts would grant duplicate allowances.
+On one host, workers share one database. WAL permits concurrent readers, but every admission and every usage read takes the single write lock, so one writer decides quota at a time. The lock covers the lookup and inserts, not execution. The host and database file are accepted single points of failure. Two independent databases cannot share one quota, because each would grant its own allowance.
 
-For multiple hosts, move admission and evidence to a replicated database, serialize writes per user and period, and pause admissions during unsafe failover. Test restoration from backup.
+The upgrade keeps the decision order and replaces the global lock. This schema has no `(user_id, quota_day)` row, so a server database cannot simply lock "the user." The port must insert or lock a row for that user and period before counting charges. Contention then follows one user's traffic. A derived counter may later live on that row; the ledger remains the audit source. Partition the ledger by month, pause admissions during unsafe failover, and test restoration before trusting the deployment.
 
-## 7. Trade-offs and delivery scope
+## 7. Trade-offs
 
-| Decision | Reason and cost |
-|---|---|
-| Charge at admission | One transaction enforces quota and records evidence. A hold becomes useful if charging moves to provider acknowledgement. |
-| Append-only usage ledger | Durable events support audits. Counting recorded charges costs more than a counter and avoids drift. In-memory evidence would disappear on restart. |
-| Execute during the request | Execution can finish on the original request. A broker adds a dependency and delivery retries. |
-| Fixed UTC day | No reset job is needed. Two full allowances can be spent on opposite sides of midnight. |
+| Decision | Reason and cost | Revisit when |
+|---|---|---|
+| Charge at admission | One transaction enforces the limit, records evidence, and survives a crash. The user pays for a service-side failure. | Failures are common, or the provider bills timeouts. |
+| Append-only usage ledger | The database rejects edits, so billing and audit read the same rows. Counting costs more than a counter. | The count appears in profiling. Add a derived counter and keep the ledger as truth. |
+| Separate rejection ledger | Attempts are auditable without charges or reserved keys. A failed `422` write can leave a response with no row. | Malformed input must always be audited. Return `503` when its row cannot be stored. |
+| Usage reads take the write lock | The first access freezes X in the same transaction that counts charges. Later reads still wait behind writers. | The snapshot exists. Use a read transaction afterward. |
+| Execute on the request | The caller gets the result without a broker. A slow provider holds the HTTP call open. | Latency requires a queue. Place it after admission, never inside the transaction. |
+| Fixed UTC day | No reset job, and the boundary is explainable. Two allowances fit around midnight. | Smoothing matters more than a simple billing period. |
 
-### Part B — minimum deliverables to implement within two hours
+Reserving a credit and capturing it only on success would stop the user paying for a confirmed server failure. It also adds a second transition, a lease for crashed holds, and a rule for success that arrives after release. The cheaper version leaves admission unchanged. On a confirmed `failed` state, append one negative usage event. `consumed` becomes a sum of credits. A crash before that refund leaves a visible, bounded overcharge. An admission-time charge still preserves evidence when a timed-out provider may already have done billable work.
 
-| Required deliverable | Acceptance criterion |
-|---|---|
-| **AI request endpoint** | Implement `POST /users/{user_id}/requests` with the execution behavior described in Section 1. An accepted request returns a result or a recorded execution error. |
-| **Per-user quota** | Enforce a configurable daily limit (default 10). With one credit remaining, two distinct concurrent requests from the same user yield exactly one admission. Another user retains their own allowance. |
-| **Usage evidence** | Commit one usage event per accepted request, including execution failures. A replay adds zero events. A failed evidence insert rolls back admission, and execution never starts. |
-| **Usage endpoint** | Implement `GET /users/{user_id}/usage`. For a fresh user at limit 2, consumption is 0 and remaining is 2. After one admission, the values are 1 and 1, including after restart. |
-| **Automated tests** | Run the automated test suite against isolated temporary databases. Exercise both routes, the last-credit race, duplicate replay, execution failure, evidence rollback, restart, and UTC rollover. Control the clock and execution outcomes. |
-| **Local storage and one-command startup** | One command starts the API on the local machine and creates the database and its structure automatically. Use the user ID in the request path as the identity for this exercise. |
-| **README and API documentation** | Document prerequisites, start and test commands, configuration, where to read the API documentation, what was implemented, and what was omitted. On a fresh database at limit 2, submit key A twice and key B once. Key C receives `429`. The usage endpoint reports 2 consumed and 0 remaining. |
+The schema cannot represent that refund. `credits` must equal 1, and the request ID is the usage event's primary key, so a request has only one event. A refund needs its own identity, a signed credit or charge/refund type, and at most one charge and one refund per request. It is the first change to make with more time.
 
-**Design only.** Defer multi-host deployment, failover, backup automation, authentication, a live provider, and billing export. The exercise runs entirely on one host. Concrete implementation choices are deferred to [AI_Usage_Metering_Implementation_Plan.md](AI_Usage_Metering_Implementation_Plan.md).
+## Delivery scope
+
+Implemented: both product endpoints, `GET /health`, atomic daily admission, both immutable ledgers, idempotent replay including `202` and derived `outcome_unknown`, the section 4 tests, and an optional dedicated seeded startup for demonstration. The normal one-command startup creates a clean schema; the seeded command owns a separate sample database and assumes that database is not prepopulated by normal traffic.
+
+Designed only: multi-host deployment, failover and backup automation, authentication, a live provider, billing export, per-user or per-plan limits, and the compensating refund.
+
+**Open questions.** Should a confirmed provider timeout be billed when the provider may bill us? Should X become per user or per plan? Is the midnight double allowance acceptable? Should validation return `422` when its audit row cannot be stored?

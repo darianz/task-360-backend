@@ -1,6 +1,6 @@
 # AI Usage Metering — Test Catalog
 
-This catalog explains every automated test in the suite. The behavior those tests check is specified in [AI_Usage_Metering_and_Quota_Design_v5.md](AI_Usage_Metering_and_Quota_Design_v5.md). The tests themselves are the FastAPI and SQLite implementation.
+This catalog explains every automated test in the suite. The behavior those tests check is specified in [AI_Usage_Metering_and_Quota_Design.md](AI_Usage_Metering_and_Quota_Design.md). The tests themselves are the FastAPI and SQLite implementation.
 
 Run the suite from the repository root:
 
