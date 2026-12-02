@@ -7,7 +7,7 @@ quota for each user, and exposes current usage and storage readiness.
 
 The detailed design and implementation plan are in:
 
-- [`docs/AI_Usage_Metering_and_Quota_Design.md`](docs/AI_Usage_Metering_and_Quota_Design.md)
+- [`docs/AI_Usage_Metering_and_Quota_Design_v5.md`](docs/AI_Usage_Metering_and_Quota_Design_v5.md)
 - [`docs/AI_Usage_Metering_Implementation_Plan.md`](docs/AI_Usage_Metering_Implementation_Plan.md)
 
 ## Charging contract
@@ -104,6 +104,8 @@ listening on port 8000 first. The command sets its own process to
 `DAILY_LIMIT=2` and `DATABASE_PATH=seeded-usage.db`; those values apply only
 to this process and do not change the shell. The database file is in the
 repository root. It is created when missing and is ignored by git.
+The seeded command assumes it owns this dedicated file; do not prepopulate
+`seeded-usage.db` through the normal API.
 
 For the current UTC day, the sample ledger contains:
 
@@ -298,7 +300,8 @@ it is still an accepted and charged request.
 
 SQLite stores:
 
-- `quota_days` — one immutable daily policy snapshot.
+- `quota_days` — one stored daily policy snapshot whose first value is
+  preserved by application writes.
 - `requests` — idempotency identity, prompt SHA-256, quota day and replayable
   execution state.
 - `usage_events` — one append-only one-credit record per accepted request.

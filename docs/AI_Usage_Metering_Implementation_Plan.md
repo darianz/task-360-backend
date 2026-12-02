@@ -1,7 +1,7 @@
 # AI Usage Metering and Quota — Implementation Plan
 
 This plan implements Part B of Task 1 based on
-`AI_Usage_Metering_and_Quota_Design.md`. The result will be a small local
+`AI_Usage_Metering_and_Quota_Design_v5.md`. The result is a small local
 FastAPI service backed by SQLite.
 
 ## 1. Scope
@@ -23,6 +23,7 @@ FastAPI service backed by SQLite.
 - Automated tests for normal behavior, concurrency, failures, restarts and UTC
   quota rollover.
 - Automatic local database setup and one-command startup.
+- An optional seeded startup backed by a separate demonstration database.
 - Swagger/OpenAPI documentation and a README.
 
 ### Deferred
@@ -48,15 +49,22 @@ Task_360/
 │   ├── models.py
 │   ├── service.py
 │   └── simulator.py
+├── scripts/
+│   └── run_seeded.py
 ├── tests/
 │   ├── conftest.py
+│   ├── test_app.py
 │   ├── test_database.py
 │   ├── test_requests.py
 │   ├── test_usage.py
 │   ├── test_concurrency.py
-│   └── test_failures.py
-├── AI_Usage_Metering_and_Quota_Design.md
-├── AI_Usage_Metering_Implementation_Plan.md
+│   ├── test_failures.py
+│   └── test_seeded_api.py
+├── docs/
+│   ├── AI_Usage_Metering_and_Quota_Design_v5.md
+│   ├── AI_Usage_Metering_Implementation_Plan.md
+│   ├── AI_Usage_Metering_Tests.md
+│   └── AI_TOOL_USAGE.md
 ├── pyproject.toml
 └── README.md
 ```
@@ -115,7 +123,7 @@ Changing `DAILY_LIMIT` after a restart does not alter an already-created day.
 - Index on `(user_id, quota_day)`
 
 Store a SHA-256 hash of the exact UTF-8 prompt rather than the prompt itself.
-The request row may be updated only to save its execution outcome.
+The application updates a request row only to save its execution outcome.
 
 ### `usage_events`
 
@@ -205,7 +213,7 @@ Responses:
 | `422` | Missing key or invalid input; audited separately without a charge |
 | `429` | A new request exceeds the user's daily quota; audited in the admission transaction without a charge |
 | `500` | The simulator failed; the accepted request remains charged |
-| `503` | Admission storage is unavailable; retry with the same key |
+| `503` | Admission or outcome storage is unavailable; retry with the same key |
 
 A duplicate terminal failure replays the same request ID and failure without
 another charge or simulator call.
@@ -218,8 +226,8 @@ that derived status. A replay must never restart simulation.
 
 `GET /users/{user_id}/usage`
 
-Read the current UTC quota-day snapshot and the user's usage count in one
-transaction. Return:
+Sample the current UTC quota day, then load or create its snapshot and count
+the user's usage in one write transaction. Return:
 
 - `user_id`
 - `period_start`
@@ -337,6 +345,7 @@ Document:
 - Swagger and OpenAPI URLs.
 - Example requests and responses.
 - Charging and idempotency semantics.
+- The optional seeded startup and its dedicated sample database.
 - Implemented and deferred functionality.
 - The choice of SQLite and its single-host limitation.
 - A short note explaining how AI tools were used.

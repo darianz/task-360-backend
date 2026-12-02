@@ -1,5 +1,8 @@
 # AI Usage Metering and Quota
 
+> **Superseded.** The current implementation-aligned specification is
+> [AI_Usage_Metering_and_Quota_Design_v5.md](AI_Usage_Metering_and_Quota_Design_v5.md).
+
 **Charging rule.** One distinct, valid AI request consumes one credit when the API durably accepts it. A later execution failure still costs one credit. Validation failures, quota rejections, and retries of an accepted request cost zero additional credits. Each user receives an independent allowance of X credits per UTC calendar day.
 
 This document specifies behavior only. Technology choices, storage configuration, startup commands, and test commands are in [AI_Usage_Metering_Implementation_Plan.md](AI_Usage_Metering_Implementation_Plan.md).
