@@ -70,11 +70,22 @@ def test_connection_policy_and_schema(database: Database) -> None:
         assert connection.execute("PRAGMA synchronous").fetchone()[0] == 2
         assert connection.execute("PRAGMA busy_timeout").fetchone()[0] == 1000
 
-    assert {"quota_days", "requests", "usage_events"} <= tables
-    assert "idx_requests_user_quota_day" in indexes
+    assert {
+        "quota_days",
+        "requests",
+        "usage_events",
+        "rejection_events",
+    } <= tables
+    assert {
+        "idx_requests_user_quota_day",
+        "idx_rejection_events_user_quota_day",
+        "idx_rejection_events_status_code",
+    } <= indexes
     assert {
         "usage_events_reject_update",
         "usage_events_reject_delete",
+        "rejection_events_reject_update",
+        "rejection_events_reject_delete",
     } <= triggers
 
 
@@ -98,10 +109,12 @@ def test_application_lifespan_initializes_fresh_database(
             SELECT COUNT(*)
             FROM sqlite_master
             WHERE type = 'table'
-              AND name IN ('quota_days', 'requests', 'usage_events')
+              AND name IN (
+                  'quota_days', 'requests', 'usage_events', 'rejection_events'
+              )
             """
         ).fetchone()[0]
-    assert table_count == 3
+    assert table_count == 4
 
 
 def test_initialization_is_idempotent_and_preserves_data(
@@ -195,6 +208,121 @@ def test_usage_event_delete_is_rejected(database: Database) -> None:
             "SELECT COUNT(*) FROM usage_events"
         ).fetchone()[0]
     assert event_count == 1
+
+
+def test_rejection_event_insert_update_and_delete(
+    database: Database,
+) -> None:
+    with database.session() as connection:
+        rejection_id = database.insert_rejection_event(
+            connection,
+            rejection_id="rejection-1",
+            occurred_at=ACCEPTED_AT,
+            quota_day=QUOTA_DAY,
+            status_code=422,
+            reason_code="invalid_prompt",
+            user_id="user-1",
+            client_key="key-1",
+        )
+
+    assert rejection_id == "rejection-1"
+
+    with pytest.raises(
+        sqlite3.IntegrityError,
+        match="rejection_events are immutable",
+    ):
+        with database.session() as connection:
+            connection.execute(
+                """
+                UPDATE rejection_events
+                SET reason_code = ?
+                WHERE rejection_id = ?
+                """,
+                ("invalid_request", rejection_id),
+            )
+
+    with pytest.raises(
+        sqlite3.IntegrityError,
+        match="rejection_events are immutable",
+    ):
+        with database.session() as connection:
+            connection.execute(
+                "DELETE FROM rejection_events WHERE rejection_id = ?",
+                (rejection_id,),
+            )
+
+    with database.session() as connection:
+        stored = connection.execute(
+            """
+            SELECT status_code, reason_code
+            FROM rejection_events
+            WHERE rejection_id = ?
+            """,
+            (rejection_id,),
+        ).fetchone()
+    assert stored is not None
+    assert dict(stored) == {
+        "status_code": 422,
+        "reason_code": "invalid_prompt",
+    }
+
+
+@pytest.mark.parametrize(
+    "event",
+    [
+        {"status_code": 500, "reason_code": "storage_error"},
+        {
+            "status_code": 422,
+            "reason_code": "invalid_prompt",
+            "daily_limit": 0,
+        },
+        {
+            "status_code": 429,
+            "reason_code": "quota_exhausted",
+            "quota_day": QUOTA_DAY,
+            "client_key": "key-1",
+            "prompt_hash": PROMPT_HASH,
+            "daily_limit": 0,
+            "consumed": 0,
+        },
+        {
+            "status_code": 429,
+            "reason_code": "quota_exhausted",
+            "quota_day": QUOTA_DAY,
+            "user_id": "user-1",
+            "client_key": "key-1",
+            "prompt_hash": "too-short",
+            "daily_limit": 0,
+            "consumed": 0,
+        },
+    ],
+)
+def test_rejection_event_constraints(
+    database: Database,
+    event: dict[str, object],
+) -> None:
+    with pytest.raises(sqlite3.IntegrityError):
+        with database.session() as connection:
+            database.insert_rejection_event(
+                connection,
+                rejection_id="rejection-1",
+                occurred_at=ACCEPTED_AT,
+                **event,
+            )
+
+
+def test_check_ready_succeeds_only_with_complete_schema(
+    database: Database,
+    tmp_path: Path,
+) -> None:
+    database.check_ready()
+
+    uninitialized = Database(tmp_path / "uninitialized.db")
+    with pytest.raises(sqlite3.OperationalError, match="schema is not ready"):
+        uninitialized.check_ready()
+
+    with pytest.raises(sqlite3.OperationalError):
+        Database(tmp_path).check_ready()
 
 
 def test_repository_operations_cover_request_lifecycle(

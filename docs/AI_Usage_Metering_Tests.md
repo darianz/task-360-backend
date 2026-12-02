@@ -8,7 +8,7 @@ Run the suite from the repository root:
 uv run pytest -q
 ```
 
-There are 39 test functions. Two of them are parametrized, so pytest runs 43 cases. Every test uses an isolated temporary database unless it builds its own application against a temporary file.
+There are 49 test functions. Three of them are parametrized, so pytest runs 57 cases. Every test uses an isolated temporary database unless it builds its own application against a temporary file.
 
 ## Shared setup
 
@@ -28,7 +28,20 @@ Source: [tests/test_app.py](../tests/test_app.py)
 
 ### `test_swagger_and_openapi_are_available`
 
-Builds the application from the shared fixtures and inspects its routes and generated schema. It proves the interactive documentation and the machine-readable API description are part of the running service, and that the published examples match the API contract. `/docs` and `/openapi.json` are registered, and the schema title is `AI Usage Metering and Quota API`. The prompt example is `Say hello.`. The success example is request `r-001` in state `succeeded`, charged, with result `Hello!`. The usage example is `user-42` on 2026-12-02 with limit 10, consumed 1, and remaining 9. Both operations point their success responses at those component schemas.
+Builds the application from the shared fixtures and inspects its routes and generated schema. It proves the interactive documentation and the machine-readable API description are part of the running service, and that the published examples match the API contract. `/docs` and `/openapi.json` are registered, and the schema title is `AI Usage Metering and Quota API`. The prompt example is `Say hello.`. The success example is request `r-001` in state `succeeded`, charged, with result `Hello!`. The usage example is `user-42` on 2026-12-02 with limit 10, consumed 1, and remaining 9. The health example reports both API and database status as `ok`. Request, usage, and health operations point their success responses at their component schemas.
+
+### `test_health_reports_database_readiness`
+
+Calls `GET /health` through the initialized application. It proves the
+documented readiness route returns `200` with exactly
+`{"status":"ok","database":"ok"}` when all required SQLite tables are
+queryable.
+
+### `test_health_returns_503_without_storage_details`
+
+Makes the readiness check raise an SQLite operational error containing a
+private path. It proves the route returns `503` with only
+`{"detail":"database unavailable"}` and does not leak the exception text.
 
 ### `test_browser_utility_routes`
 
@@ -55,11 +68,18 @@ Source: [tests/test_database.py](../tests/test_database.py)
 
 ### `test_connection_policy_and_schema`
 
-Opens one initialized connection and reads its pragmas, tables, and indexes. It proves each connection is configured for the local durability and concurrency rules, and that the schema required by admission exists. Foreign keys are on, the journal mode is WAL, synchronous mode is FULL, and the busy timeout is 1000 ms. The tables `quota_days`, `requests`, and `usage_events` exist, along with the `idx_requests_user_quota_day` metering index. Triggers `usage_events_reject_update` and `usage_events_reject_delete` are installed so the ledger cannot be rewritten in place.
+Opens one initialized connection and reads its pragmas, tables, indexes, and
+triggers. It proves each connection is configured for the local durability and
+concurrency rules, and that the schema required by admission and rejection
+auditing exists. Foreign keys are on, the journal mode is WAL, synchronous mode
+is FULL, and the busy timeout is 1000 ms. The four tables are `quota_days`,
+`requests`, `usage_events`, and `rejection_events`. Request metering and
+rejection lookup indexes exist. Both event tables have update and delete
+immutability triggers.
 
 ### `test_application_lifespan_initializes_fresh_database`
 
-Creates an application whose database file does not exist yet, then enters and leaves the application lifespan. It proves one-command startup creates local storage by itself. The file is absent before startup and present afterward, and it contains all three tables.
+Creates an application whose database file does not exist yet, then enters and leaves the application lifespan. It proves one-command startup creates local storage by itself. The file is absent before startup and present afterward, and it contains all four tables.
 
 ### `test_initialization_is_idempotent_and_preserves_data`
 
@@ -84,6 +104,25 @@ Inserts one admission, then tries to change the acceptance time of its usage eve
 ### `test_usage_event_delete_is_rejected`
 
 Inserts one admission, then tries to delete its usage event. It proves a recorded charge cannot be removed. The delete raises an integrity error saying usage events are immutable, and the usage-event count remains 1.
+
+### `test_rejection_event_insert_update_and_delete`
+
+Inserts a deterministic `422` rejection event, then attempts to update and
+delete it. It proves the repository accepts a valid rejection while both
+immutability triggers reject later changes. The original status and reason
+remain stored.
+
+### `test_rejection_event_constraints`
+
+Attempts four malformed rejection inserts. It proves the schema rejects an
+unsupported status, a `422` carrying quota counters, a `429` missing its user,
+and an invalid prompt-hash length. Each case raises an integrity error.
+
+### `test_check_ready_succeeds_only_with_complete_schema`
+
+Checks readiness against the initialized fixture, a fresh uninitialized file,
+and a directory used as a database path. It proves a complete schema returns
+normally while missing or unusable storage raises an SQLite operational error.
 
 ### `test_repository_operations_cover_request_lifecycle`
 
@@ -131,20 +170,48 @@ Submits the prompt `  Héllo 🌍  ` with idempotency key `key-1`. It proves a v
 
 ### `test_invalid_input_returns_422_without_a_charge`
 
-Submits input the API must reject before admission. It proves validation failures cost nothing and leave no request or usage evidence. Every case returns `422`, and both `requests` and `usage_events` stay empty:
+Submits input the API must reject before admission. It proves validation
+failures cost nothing and create no request or usage evidence while appending
+exactly one sanitized rejection event. The rows use stable reason codes,
+contain no prompt column or raw prompt text, leave policy counters null, and
+store the SHA-256 only when the submitted prompt is a nonblank string:
 
 - Prompt `""` with key `key-1`.
 - Prompt `"   "` with key `key-1`.
 - Prompt `hello` with the idempotency key omitted.
 - Prompt `hello` with key `"   "`.
+- Prompt `hello` and a whitespace-only user path.
+
+### `test_validation_response_survives_rejection_audit_failure`
+
+Installs a trigger that aborts rejection-event inserts, then submits a blank
+prompt. It proves audit storage is best-effort for validation failures: the
+client still receives the normal `422`, and request, usage, and rejection
+tables remain empty.
 
 ### `test_zero_limit_rejects_and_persists_the_daily_policy`
 
-Starts an application whose daily limit is 0 and submits one otherwise valid request. It proves an allowance of zero rejects new work while still recording the policy that caused the rejection. The response is `429` and its detail reports limit 0. No request or usage event is written. The quota-day row for 2026-12-02 stores limit 0.
+Starts an application whose daily limit is 0 and submits one otherwise valid
+request. It proves an allowance of zero rejects new work while recording both
+the daily policy and one `429` audit row. The rejection contains user, key,
+exact-prompt hash, quota day, limit 0, and consumed 0. No request or usage event
+is written.
 
 ### `test_quota_is_per_user_and_replay_is_checked_before_quota`
 
-Uses daily limit 1. It submits key `key-1` for `user-1`, repeats that same request, submits key `key-2` for `user-1`, and submits key `key-1` for `user-2`. It proves a replay is recognized before the quota check, a second new request is rejected when the user is exhausted, and another user still has a separate allowance even when the key text matches. The first response is `200`. The replay is `200` with the same request ID. The second key is `429`. The other user is `200`. Each user has exactly one usage event.
+Uses daily limit 1. It submits key `key-1` for `user-1`, repeats that same
+request, submits key `key-2` for `user-1`, and submits key `key-1` for
+`user-2`. It proves a replay is recognized before the quota check, creates no
+rejection row, and a second new request is rejected with exactly one `429`
+row. Another user still has a separate allowance even when the key text
+matches. Each user has exactly one usage event.
+
+### `test_quota_rejected_key_can_be_admitted_on_a_later_day`
+
+Exhausts day one with one key, receives `429` for `reusable-key`, advances the
+clock to day two, and submits `reusable-key` again. It proves rejection auditing
+does not reserve the key: the second-day request is admitted and charged, while
+the original rejection remains as one separate audit row.
 
 ### `test_evidence_failure_rolls_back_request`
 
@@ -172,15 +239,15 @@ Source: [tests/test_concurrency.py](../tests/test_concurrency.py)
 
 ### `test_two_requests_racing_for_final_credit_admit_exactly_one`
 
-Sets the daily limit to 1 and starts two threads together. Each thread admits a different key for the same user. It proves two new requests competing for the last credit cannot both commit. The write transaction lets one admission through and rejects the other. The outcomes are one acceptance and one quota rejection. The database contains one request, one usage event, and a consumed count of 1.
+Sets the daily limit to 1 and starts two threads together. Each thread admits a different key for the same user. It proves two new requests competing for the last credit cannot both commit. The write transaction lets one admission through and records the other rejection in the same serialized decision. The database contains one request, one usage event, one rejection event, and a consumed count of 1.
 
 ### `test_two_http_clients_racing_for_final_credit_execute_once`
 
-Sets the daily limit to 1 and sends two HTTP requests at the same time, each through its own client, with different keys and prompts. It proves the final-credit race also holds at the API boundary: one caller is admitted, the other is rejected, and execution runs only for the admission. The status codes are `200` and `429`. The simulator was called once. The database contains one request and one usage event.
+Sets the daily limit to 1 and sends two HTTP requests at the same time, each through its own client, with different keys and prompts. It proves the final-credit race also holds at the API boundary: one caller is admitted, the other is rejected and audited, and execution runs only for the admission. The status codes are `200` and `429`. The simulator was called once. The database contains one request, one usage event, and one rejection event.
 
 ### `test_in_flight_duplicate_returns_202_and_runs_simulator_once`
 
-Starts a request whose simulator blocks until the test releases it. After execution has started, the test submits the same user, key, and prompt on a second call. It proves a duplicate that arrives before the first call finishes does not start a second execution or record a second charge. The duplicate returns `202` with state `accepted` and the original request ID. The first call then returns `200`. The simulator ran once, and the database contains one request and one usage event.
+Starts a request whose simulator blocks until the test releases it. After execution has started, the test submits the same user, key, and prompt on a second call. It proves a duplicate that arrives before the first call finishes does not start a second execution, charge, or rejection audit. The duplicate returns `202` with state `accepted` and the original request ID. The first call then returns `200`. The simulator ran once, and the database contains one request, one usage event, and no rejection events.
 
 ## Failures and recovery
 
@@ -208,8 +275,26 @@ Admits a request directly, so execution never runs, then replays it through HTTP
 
 ### `test_lock_timeout_returns_503_then_same_key_can_be_retried`
 
-Holds an immediate write transaction on a separate connection, submits a request while that lock is held, releases the lock, and submits the same key again. It proves a request that cannot obtain the write lock within the one-second busy timeout returns `503` without executing or charging, and the same key can be used for the real attempt once storage is free. The locked call is `503` and tells the client to reuse its idempotency key. The simulator has not run. The retry is `200` with state `succeeded`. One request, one usage event, and one simulator call exist afterward.
+Holds an immediate write transaction on a separate connection, submits a request while that lock is held, releases the lock, and submits the same key again. It proves a request that cannot obtain the write lock within the one-second busy timeout returns `503` without executing, charging, or requiring a rejection audit, and the same key can be used for the real attempt once storage is free. The locked call is `503` and tells the client to reuse its idempotency key. The rejection table is empty before retry. The retry is `200` with state `succeeded`. One request, one usage event, and one simulator call exist afterward.
 
 ### `test_outcome_write_failure_preserves_admission_and_evidence`
 
 Installs a trigger that aborts updates to a request's state, then submits a request whose simulator succeeds. It proves a failure while saving the execution outcome keeps the committed admission and its charge, and a retry does not run execution again. The response is `503` and tells the client to reuse its idempotency key. The simulator ran once, but the stored state is still `accepted` and one usage event remains. The retry is `202` with the original request ID, and the simulator is not called again.
+
+## Seeded startup
+
+Source: [tests/test_seeded_api.py](../tests/test_seeded_api.py)
+
+These tests call the sample-ledger function used by `scripts/run_seeded.py`. They do not start Uvicorn. The sample day is 2026-12-02, and the daily limit is 2.
+
+### `test_seed_records_exhausted_and_partial_usage`
+
+Seeds a database file that does not exist yet. It proves the command can create its ledger and that the current UTC day contains one user at the credit limit and one user with credit remaining, including both stored outcomes. The file is absent before seeding. Afterwards the quota day is `2026-12-02` with limit 2. `user-limit` has consumed 2 credits: `seed-success-2026-12-02` succeeded with `Hello!`, and `seed-failure-2026-12-02` failed with `simulated provider failure`. `user-active` has consumed 1 credit through succeeded key `seed-success-2026-12-02`. All three requests store the SHA-256 of `Say hello.` and there are three usage events.
+
+### `test_seed_repeat_does_not_add_charges`
+
+Seeds the same database twice at the same timestamp. It proves a repeated startup on the same UTC day does not create another charge. The quota day remains `2026-12-02`. Three requests and three usage events remain. `user-limit` has still consumed 2, and `user-active` has still consumed 1.
+
+### `test_seed_on_a_later_day_preserves_the_earlier_day`
+
+Seeds 2026-12-02 and then 2026-12-03. It proves a later UTC day gets its own sample charges without changing the earlier day. Each day has `user-limit` at 2 consumed and `user-active` at 1 consumed. The ledger contains six usage events.

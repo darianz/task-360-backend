@@ -63,6 +63,20 @@ class UsageResponse(BaseModel):
     remaining: int = Field(ge=0)
 
 
+class HealthResponse(BaseModel):
+    """Readiness of the API and its SQLite schema."""
+
+    model_config = ConfigDict(
+        extra="forbid",
+        json_schema_extra={
+            "examples": [{"status": "ok", "database": "ok"}],
+        },
+    )
+
+    status: Literal["ok"]
+    database: Literal["ok"]
+
+
 class PromptRequest(BaseModel):
     """A prompt validated without normalizing its text."""
 

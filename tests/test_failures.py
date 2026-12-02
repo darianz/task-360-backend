@@ -314,6 +314,10 @@ def test_lock_timeout_returns_503_then_same_key_can_be_retried(
     assert unavailable.status_code == 503
     assert "same Idempotency-Key" in unavailable.json()["detail"]
     assert simulator_calls == 0
+    with database.session() as connection:
+        assert connection.execute(
+            "SELECT COUNT(*) FROM rejection_events"
+        ).fetchone()[0] == 0
 
     retry = post_request(application)
     assert retry.status_code == 200

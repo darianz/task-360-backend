@@ -134,6 +134,18 @@ class AdmissionService:
                     quota_day=period.key,
                 )
                 if consumed >= daily_limit:
+                    self.database.insert_rejection_event(
+                        connection,
+                        occurred_at=accepted_at,
+                        quota_day=period.key,
+                        status_code=429,
+                        reason_code="quota_exhausted",
+                        user_id=user_id,
+                        client_key=client_key,
+                        prompt_hash=prompt_hash,
+                        daily_limit=daily_limit,
+                        consumed=consumed,
+                    )
                     quota_error = QuotaExceeded(
                         limit=daily_limit,
                         consumed=consumed,

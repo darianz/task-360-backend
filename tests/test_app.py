@@ -3,6 +3,7 @@
 import asyncio
 from collections.abc import Callable
 from datetime import datetime
+import sqlite3
 
 from fastapi import FastAPI
 import httpx
@@ -42,6 +43,9 @@ def test_swagger_and_openapi_are_available(app: FastAPI) -> None:
             "remaining": 9,
         }
     ]
+    assert components["HealthResponse"]["examples"] == [
+        {"status": "ok", "database": "ok"}
+    ]
 
     submit_operation = schema["paths"]["/users/{user_id}/requests"]["post"]
     assert submit_operation["requestBody"]["content"]["application/json"][
@@ -55,6 +59,52 @@ def test_swagger_and_openapi_are_available(app: FastAPI) -> None:
     assert usage_operation["responses"]["200"]["content"]["application/json"][
         "schema"
     ] == {"$ref": "#/components/schemas/UsageResponse"}
+
+    health_operation = schema["paths"]["/health"]["get"]
+    assert health_operation["responses"]["200"]["content"]["application/json"][
+        "schema"
+    ] == {"$ref": "#/components/schemas/HealthResponse"}
+
+
+def test_health_reports_database_readiness(app: FastAPI) -> None:
+    async def request_health() -> httpx.Response:
+        async with app.router.lifespan_context(app):
+            transport = httpx.ASGITransport(app=app)
+            async with httpx.AsyncClient(
+                transport=transport,
+                base_url="http://test",
+            ) as client:
+                return await client.get("/health")
+
+    response = asyncio.run(request_health())
+
+    assert response.status_code == 200
+    assert response.json() == {"status": "ok", "database": "ok"}
+
+
+def test_health_returns_503_without_storage_details(
+    app: FastAPI,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def unavailable() -> None:
+        raise sqlite3.OperationalError("private database path")
+
+    monkeypatch.setattr(app.state.database, "check_ready", unavailable)
+
+    async def request_health() -> httpx.Response:
+        async with app.router.lifespan_context(app):
+            transport = httpx.ASGITransport(app=app)
+            async with httpx.AsyncClient(
+                transport=transport,
+                base_url="http://test",
+            ) as client:
+                return await client.get("/health")
+
+    response = asyncio.run(request_health())
+
+    assert response.status_code == 503
+    assert response.json() == {"detail": "database unavailable"}
+    assert "private database path" not in response.text
 
 
 def test_browser_utility_routes(app: FastAPI) -> None:

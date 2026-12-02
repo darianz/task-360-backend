@@ -15,16 +15,24 @@ sequenceDiagram
     participant D as Database
     participant E as AI execution
     C->>A: Submit prompt and request key
+    alt Invalid submission
+        A->>D: Append 422 rejection audit
+        A-->>C: Standard validation response
+    else Valid submission
     A->>D: Check key and quota in one write transaction
-    alt Existing key or exhausted quota
-        D-->>A: Existing request or quota decision
-        A-->>C: Replay, conflict, or quota rejection
+    alt Existing key
+        D-->>A: Existing request
+        A-->>C: Replay or conflict
+    else Exhausted quota
+        A->>D: Append 429 rejection audit and commit
+        A-->>C: Quota rejection
     else New request with capacity
         A->>D: Insert request and one usage event, then commit
         A->>E: Execute after commit
         E-->>A: Result or execution failure
         A->>D: Save execution outcome
         A-->>C: Return recorded outcome
+    end
     end
 ```
 
@@ -46,7 +54,7 @@ Example response on success (`200 OK`)
 {"request_id":"r-001","state":"succeeded","charged":true,"result":"Hello!"}
 ```
 
-An execution failure returns `500` with the original request ID, `state: "failed"`, and `charged: true`. At quota, a new request returns `429` without a usage event or an execution.
+An execution failure returns `500` with the original request ID, `state: "failed"`, and `charged: true`. At quota, a new request returns `429` without a request row, usage event, or execution. The quota decision appends a separate rejection audit record in the admission transaction.
 
 ### Required endpoint 2 — read current usage and remaining credits
 
@@ -59,6 +67,13 @@ An execution failure returns `500` with the original request ID, `state: "failed
 
 A user with no activity returns `consumed: 0` and the full allowance. Both operations and their response examples are published in the API documentation.
 
+### Readiness endpoint
+
+`GET /health` consumes zero credits. It returns `200` with API and database
+status set to `ok` only when the service can query all required SQLite tables.
+If storage is unavailable, it returns `503` without exposing a path or
+exception detail.
+
 ## 2. Data model and audit evidence
 
 | Record | Fields and purpose |
@@ -66,29 +81,41 @@ A user with no activity returns `consumed: 0` and the full allowance. Both opera
 | Quota day | UTC day (unique identifier) and nonnegative limit. One shared policy snapshot per day gives all users the same X, including users who first arrive after a restart. |
 | Request | Request ID (unique identifier), user ID, client key, a fingerprint of the exact prompt, quota day, execution state, and a replayable result or error. The pair `(user_id, client_key)` is unique across days. Lookups by `(user_id, quota_day)` support metering. |
 | Usage event | Request ID (unique identifier and reference to the request), UTC acceptance timestamp, and `credits` constrained to 1. Each admission inserts one immutable charge. The service only reads or appends evidence. |
+| Rejection event | Rejection ID, UTC occurrence time, status and stable reason codes, optional sanitized request identity and prompt SHA-256, and quota policy details for `429`. Rows are append-only. They are not accepted requests, do not reference request rows, and do not reserve `(user_id, client_key)`. |
 
-For a dispute, the user and client key identify the request. Its usage event shows when the credit was consumed. Its quota day identifies the limit in force. Raw prompt text is not stored; the request stores a fingerprint and a replayable execution result or error. A real provider result may contain prompt-derived information and would require an explicit retention, encryption, and redaction policy. This exercise retains all records so an old key can still be recognized.
+For a dispute, the user and client key identify an accepted request. Its usage
+event shows when the credit was consumed. Its quota day identifies the limit in
+force. A rejection event records only `422` validation attempts or `429` quota
+decisions. Validation rows omit values that are missing, blank, or not
+trustworthy; quota rows include the user, key, prompt hash, quota day, limit,
+and consumed count. Raw prompt text is never stored in either ledger. A request
+stores a fingerprint and a replayable execution result or error. A real
+provider result may contain prompt-derived information and would require an
+explicit retention, encryption, and redaction policy. This exercise retains all
+accepted requests so an accepted key can still be recognized.
 
 ## 3. Quota enforcement
 
 The database must enforce referential integrity, and a commit is acknowledged only after the charge is durable. The admission decision runs in one atomic write transaction that is serialized with other admissions before the decision is made. Read the UTC clock after that serialization is in place. The transaction has three steps.
 
 1. Look up the user and key. An exact replay returns the recorded state, even at quota. A changed prompt under the same key returns `409`.
-2. Load the daily limit. Count that user’s usage events for the day. At `consumed >= X`, end the transaction and return `429`.
+2. Load the daily limit. Count that user’s usage events for the day. At `consumed >= X`, append a `429` rejection event with the decision inputs, commit the transaction, and return `429`. Do not insert a request or usage event.
 3. Insert the request in `accepted` state and its usage event. Commit both, then run execution outside the transaction. If either insert fails, both roll back.
 
-With 9 of 10 credits consumed, the first writer can commit the tenth charge. The next writer sees 10 and rejects its request. Both endpoints use the same formula, **remaining = limit − consumed**.
+With 9 of 10 credits consumed, the first writer can commit the tenth charge. The next writer sees 10 and records its rejection without consuming the key. Both endpoints use the same formula, **remaining = limit − consumed**.
 
 ## 4. Edge cases and acceptance tests
 
 | Case | Expected behavior |
 |---|---|
-| Two keys race for the final credit | One admission, one `429`, one usage event, and one execution. Test through two concurrent clients against the same database. |
+| Two keys race for the final credit | One admission, one `429` rejection event, one usage event, and one execution. Test through two concurrent clients against the same database. |
 | Two callers submit the same key and prompt | While the first call runs, the duplicate gets `202`. After completion it gets the stored outcome. Total charges and executions both remain one. |
 | Key reuse and user isolation | Changed input with the same key returns `409`. Identical input with a fresh key is a new operation. Different users may use the same key. |
-| Invalid input or limits | Missing key or blank prompt returns `422`. X = 0 rejects new requests. Negative or noninteger X prevents startup. |
+| Invalid input or limits | Missing key or blank prompt returns `422` and one sanitized rejection event. X = 0 returns `429` and records the quota policy. Neither case creates a request or usage event. Negative or noninteger X prevents startup. |
+| Rejected idempotency key | A key appearing only in the rejection ledger remains reusable. A later valid submission can be admitted when quota is available. |
 | Midnight or configuration change | Periods include their start and exclude their end. A cross-midnight completion or replay belongs to its original admission day. Persist the daily limit at startup or first access after rollover. Restarting with a new X leaves the existing day intact. |
 | Failure or client disconnect | An accepted execution failure returns `500` with `charged: true`. Losing the response never authorizes another execution under the same key. |
+| Readiness | `GET /health` returns `200` only when every required table is queryable; storage failure returns a sanitized `503`. It never charges or creates audit rows. |
 
 ## 5. Failure handling
 

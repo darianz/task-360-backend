@@ -2,7 +2,8 @@
 
 A local FastAPI implementation of Task 1 from the developer home assignment.
 It admits AI requests, records one durable usage event per accepted request,
-enforces an independent quota for each user and exposes current usage.
+audits validation and quota rejections separately, enforces an independent
+quota for each user, and exposes current usage and storage readiness.
 
 The detailed design and implementation plan are in:
 
@@ -15,7 +16,9 @@ One distinct, valid request consumes one credit when its admission and usage
 evidence commit to SQLite.
 
 - A later simulated AI failure still costs one credit.
-- Validation failures and quota rejections cost no credits.
+- Validation failures and quota rejections cost no credits. They are recorded
+  in a separate append-only rejection ledger without becoming requests or
+  reserving idempotency keys.
 - Retrying an accepted request with the same user, idempotency key and exact
   prompt does not add a charge or invoke the simulator again.
 - Reusing a key with different prompt content returns `409 Conflict`.
@@ -83,13 +86,63 @@ Opening the root URL redirects to Swagger UI. Browsers may also request
 `/json/version` is a Chromium DevTools discovery probe rather than an API
 route, so its `404 Not Found` response is expected.
 
-### 4. Run the tests
+The normal command does not insert sample users or usage. A user appears in
+the ledger only after a request is submitted.
+
+### 4. Run with sample data
+
+This separate command creates a dedicated sample ledger and starts the API.
+It does not run as part of normal startup, and it does not write to `usage.db`.
+Run it from the repository root:
+
+```bash
+uv run python scripts/run_seeded.py
+```
+
+The same command works in PowerShell and POSIX shells. Stop any server already
+listening on port 8000 first. The command sets its own process to
+`DAILY_LIMIT=2` and `DATABASE_PATH=seeded-usage.db`; those values apply only
+to this process and do not change the shell. The database file is in the
+repository root. It is created when missing and is ignored by git.
+
+For the current UTC day, the sample ledger contains:
+
+- `user-limit` — 2 credits consumed and none remaining. Key
+  `seed-success-YYYY-MM-DD` stored a success with result `Hello!`. Key
+  `seed-failure-YYYY-MM-DD` stored a failure with error
+  `simulated provider failure`. Both used the prompt `Say hello.`.
+- `user-active` — 1 credit consumed and 1 remaining. Key
+  `seed-success-YYYY-MM-DD` stored a success with result `Hello!` for the
+  prompt `Say hello.`.
+- Any other user, such as `user-42` — no stored requests, so usage reads
+  consumed 0 and remaining 2.
+
+Replace `YYYY-MM-DD` with the current UTC date. On 2026-12-02, for example,
+the exhausted user's failure key is `seed-failure-2026-12-02`.
+
+Check the seeded state:
+
+```bash
+curl http://127.0.0.1:8000/users/user-limit/usage
+curl http://127.0.0.1:8000/users/user-active/usage
+```
+
+Replaying one of those users with the same key and exact prompt returns the
+stored result without another charge. A new key for `user-limit` returns `429`.
+A new key for `user-active` consumes its remaining credit.
+
+Running the command again on the same UTC day does not add charges. Running it
+on a later UTC day adds that day's sample charges and leaves earlier days
+unchanged. Delete `seeded-usage.db` before running the command when a
+completely fresh sample ledger is needed.
+
+### 5. Run the tests
 
 ```bash
 uv run pytest -q
 ```
 
-Tests use isolated temporary SQLite files and deterministic clocks and simulators. They cover both HTTP routes, the final-credit race, concurrent duplicates, failures, evidence rollback, restarts and UTC rollover.
+Tests use isolated temporary SQLite files and deterministic clocks and simulators. They cover both HTTP routes, the final-credit race, concurrent duplicates, failures, evidence rollback, restarts, UTC rollover, and the optional seeded ledger.
 
 Every test is explained in [`docs/AI_Usage_Metering_Tests.md`](docs/AI_Usage_Metering_Tests.md).
 
@@ -101,10 +154,10 @@ Settings are read from environment variables once at startup.
   Default `10`. The first use of a day stores this value, and a later restart
   keeps that stored allowance. `0` starts the service and rejects every new
   request with `429`. A negative or noninteger value prevents startup.
-- `DATABASE_PATH` — SQLite file for quota days, requests, and usage events.
-  Default `./usage.db`, relative to the directory where the service is
-  started. Startup creates the file and its tables when they are missing.
-  Processes that use the same path share one ledger.
+- `DATABASE_PATH` — SQLite file for quota days, requests, usage events, and
+  rejection events. Default `./usage.db`, relative to the directory where the
+  service is started. Startup creates the file and its tables when they are
+  missing. Processes that use the same path share one ledger.
 - `SIMULATOR_FAILURE_RATE` — chance from `0.0` to `1.0` that an accepted
   execution fails. Default `0.10`, about one failure in ten. `0.0` never
   fails and `1.0` always fails. The credit is consumed before this roll, so a
@@ -180,6 +233,12 @@ An accepted request without a stored outcome is returned as `202 accepted` for
 up to 30 seconds. After that it is reported as `200 outcome_unknown`. This is a
 derived state: a late stored success or failure supersedes it.
 
+Responses `422` and `429` create rejection audit records but cost zero credits.
+They do not create request or usage rows, and their idempotency keys remain
+available for a later valid admission. The audit ledger stores a prompt
+SHA-256 only when a valid nonblank prompt is available; it never stores the raw
+prompt.
+
 ### Read current usage
 
 ```http
@@ -207,6 +266,17 @@ Example response:
 
 This endpoint consumes no credits.
 
+### Check readiness
+
+```http
+GET /health
+```
+
+The response is `200 OK` with `{"status":"ok","database":"ok"}` when the API
+can query all required SQLite tables. It returns `503 Service Unavailable`
+with `{"detail":"database unavailable"}` when storage cannot be queried. This
+endpoint consumes no credits and does not expose database paths or errors.
+
 ## Required A/A/B/C walkthrough
 
 Use a fresh database and start the service with `DAILY_LIMIT=2`.
@@ -232,26 +302,31 @@ SQLite stores:
 - `requests` — idempotency identity, prompt SHA-256, quota day and replayable
   execution state.
 - `usage_events` — one append-only one-credit record per accepted request.
+- `rejection_events` — append-only audit records for `422` and `429`
+  submission attempts.
 
-Raw prompt text is not stored. A request stores its fingerprint and a replayable
-execution result or error. A real provider result may contain prompt-derived
-information. `BEGIN IMMEDIATE` serializes each quota decision, so two requests
-racing for the final credit cannot both be admitted. Simulation runs after
-commit and outside the write transaction.
+Raw prompt text is not stored in request or rejection records. A request stores
+its fingerprint and a replayable execution result or error. A real provider
+result may contain prompt-derived information. `BEGIN IMMEDIATE` serializes
+each quota decision, so two requests racing for the final credit cannot both be
+admitted. A quota rejection is appended in that same transaction. Simulation
+runs after commit and outside the write transaction.
 
 WAL permits concurrent reads and one writer on a single host. The SQLite file
 and its host remain single points of failure.
 
 ## Implemented
 
-- Both required HTTP endpoints and generated OpenAPI documentation
+- Request, usage, and readiness endpoints with generated OpenAPI documentation
 - Configurable per-user UTC daily quota
 - Durable usage evidence, including simulated failures
+- Append-only, prompt-free audit evidence for validation and quota rejections
 - Idempotency, replay and changed-input conflict handling
 - Atomic final-credit enforcement across separate SQLite connections
 - Restart persistence and daily policy snapshots
 - Lock timeout, unknown-outcome and outcome-write failure handling
-- Automated API, concurrency, durability, rollover and failure tests
+- Automated API, concurrency, durability, rollover, failure, and seeded-ledger tests
+- Optional seeded startup through `scripts/run_seeded.py`, separate from a clean startup
 
 ## Deliberately deferred
 

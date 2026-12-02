@@ -100,22 +100,77 @@ def test_valid_request_atomically_records_request_and_usage(
 
 
 @pytest.mark.parametrize(
-    ("prompt", "client_key"),
+    (
+        "user_id",
+        "prompt",
+        "client_key",
+        "reason_code",
+        "stored_user_id",
+        "stored_client_key",
+        "has_prompt_hash",
+    ),
     [
-        ("", "key-1"),
-        ("   ", "key-1"),
-        ("hello", None),
-        ("hello", "   "),
+        (
+            "user-1",
+            "",
+            "key-1",
+            "invalid_prompt",
+            "user-1",
+            "key-1",
+            False,
+        ),
+        (
+            "user-1",
+            "   ",
+            "key-1",
+            "invalid_prompt",
+            "user-1",
+            "key-1",
+            False,
+        ),
+        (
+            "user-1",
+            "hello",
+            None,
+            "missing_idempotency_key",
+            "user-1",
+            None,
+            True,
+        ),
+        (
+            "user-1",
+            "hello",
+            "   ",
+            "invalid_idempotency_key",
+            "user-1",
+            None,
+            True,
+        ),
+        (
+            " ",
+            "hello",
+            "key-1",
+            "invalid_user_id",
+            None,
+            "key-1",
+            True,
+        ),
     ],
 )
 def test_invalid_input_returns_422_without_a_charge(
     app: FastAPI,
     database: Database,
+    user_id: str,
     prompt: str,
     client_key: str | None,
+    reason_code: str,
+    stored_user_id: str | None,
+    stored_client_key: str | None,
+    has_prompt_hash: bool,
 ) -> None:
     response = submit_sync(
         app,
+        user_id=user_id,
         prompt=prompt,
         client_key=client_key,
     )
@@ -123,6 +178,60 @@ def test_invalid_input_returns_422_without_a_charge(
     assert response.status_code == 422
     assert table_count(database, "requests") == 0
     assert table_count(database, "usage_events") == 0
+    with database.session() as connection:
+        rejection = connection.execute(
+            "SELECT * FROM rejection_events"
+        ).fetchone()
+        rejection_count = connection.execute(
+            "SELECT COUNT(*) FROM rejection_events"
+        ).fetchone()[0]
+
+    assert rejection_count == 1
+    assert rejection is not None
+    assert rejection["status_code"] == 422
+    assert rejection["reason_code"] == reason_code
+    assert rejection["user_id"] == stored_user_id
+    assert rejection["client_key"] == stored_client_key
+    assert rejection["quota_day"] == QUOTA_DAY
+    assert rejection["daily_limit"] is None
+    assert rejection["consumed"] is None
+    expected_prompt_hash = (
+        sha256(prompt.encode("utf-8")).hexdigest()
+        if has_prompt_hash
+        else None
+    )
+    assert rejection["prompt_hash"] == expected_prompt_hash
+    assert "prompt" not in rejection.keys()
+    if prompt:
+        assert all(
+            prompt not in str(stored_value)
+            for stored_value in rejection
+            if stored_value is not None
+        )
+
+
+def test_validation_response_survives_rejection_audit_failure(
+    app: FastAPI,
+    database: Database,
+) -> None:
+    with database.session() as connection:
+        connection.execute(
+            """
+            CREATE TRIGGER reject_rejection_audit
+            BEFORE INSERT ON rejection_events
+            BEGIN
+                SELECT RAISE(ABORT, 'forced rejection audit failure');
+            END
+            """
+        )
+
+    response = submit_sync(app, prompt="")
+
+    assert response.status_code == 422
+    assert response.json()["detail"]
+    assert table_count(database, "requests") == 0
+    assert table_count(database, "usage_events") == 0
+    assert table_count(database, "rejection_events") == 0
 
 
 def test_zero_limit_rejects_and_persists_the_daily_policy(
@@ -147,7 +256,19 @@ def test_zero_limit_rejects_and_persists_the_daily_policy(
             "SELECT daily_limit FROM quota_days WHERE quota_day = ?",
             (QUOTA_DAY,),
         ).fetchone()["daily_limit"]
+        rejection = connection.execute(
+            "SELECT * FROM rejection_events"
+        ).fetchone()
     assert stored_limit == 0
+    assert rejection is not None
+    assert rejection["status_code"] == 429
+    assert rejection["reason_code"] == "quota_exhausted"
+    assert rejection["user_id"] == "user-1"
+    assert rejection["client_key"] == "key-1"
+    assert rejection["prompt_hash"] == sha256(b"hello").hexdigest()
+    assert rejection["quota_day"] == QUOTA_DAY
+    assert rejection["daily_limit"] == 0
+    assert rejection["consumed"] == 0
 
 
 def test_quota_is_per_user_and_replay_is_checked_before_quota(
@@ -193,6 +314,75 @@ def test_quota_is_per_user_and_replay_is_checked_before_quota(
             user_id="user-2",
             quota_day=QUOTA_DAY,
         ) == 1
+        rejection_count = connection.execute(
+            "SELECT COUNT(*) FROM rejection_events"
+        ).fetchone()[0]
+        rejection = connection.execute(
+            """
+            SELECT client_key, status_code
+            FROM rejection_events
+            """
+        ).fetchone()
+
+    assert rejection_count == 1
+    assert rejection is not None
+    assert rejection["client_key"] == "key-2"
+    assert rejection["status_code"] == 429
+
+
+def test_quota_rejected_key_can_be_admitted_on_a_later_day(
+    tmp_path: Path,
+) -> None:
+    current_time = {
+        "value": datetime(2026, 12, 2, 12, 0, tzinfo=UTC),
+    }
+
+    def clock() -> datetime:
+        return current_time["value"]
+
+    database = Database(tmp_path / "usage.db")
+    application = create_app(
+        settings=Settings(
+            daily_limit=1,
+            database_path=database.path,
+            simulator_failure_rate=0.0,
+            simulator_min_delay_ms=0,
+            simulator_max_delay_ms=0,
+        ),
+        clock=clock,
+        database=database,
+    )
+
+    first = submit_sync(application, client_key="key-1")
+    rejected = submit_sync(application, client_key="reusable-key")
+    current_time["value"] = datetime(2026, 12, 3, 12, 0, tzinfo=UTC)
+    admitted = submit_sync(application, client_key="reusable-key")
+
+    assert first.status_code == 200
+    assert rejected.status_code == 429
+    assert admitted.status_code == 200
+
+    with database.session() as connection:
+        reusable_request = database.get_request(
+            connection,
+            user_id="user-1",
+            client_key="reusable-key",
+        )
+        rejection_count = connection.execute(
+            """
+            SELECT COUNT(*)
+            FROM rejection_events
+            WHERE client_key = 'reusable-key'
+            """
+        ).fetchone()[0]
+        usage_count = connection.execute(
+            "SELECT COUNT(*) FROM usage_events"
+        ).fetchone()[0]
+
+    assert reusable_request is not None
+    assert reusable_request["quota_day"] == "2026-12-03"
+    assert rejection_count == 1
+    assert usage_count == 2
 
 
 def test_evidence_failure_rolls_back_request(

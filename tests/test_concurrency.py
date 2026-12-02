@@ -55,6 +55,9 @@ def test_two_requests_racing_for_final_credit_admit_exactly_one(
         usage_count = connection.execute(
             "SELECT COUNT(*) FROM usage_events"
         ).fetchone()[0]
+        rejection_count = connection.execute(
+            "SELECT COUNT(*) FROM rejection_events"
+        ).fetchone()[0]
         consumed = database.count_usage(
             connection,
             user_id="user-1",
@@ -63,6 +66,7 @@ def test_two_requests_racing_for_final_credit_admit_exactly_one(
 
     assert request_count == 1
     assert usage_count == 1
+    assert rejection_count == 1
     assert consumed == 1
 
 
@@ -123,9 +127,13 @@ def test_two_http_clients_racing_for_final_credit_execute_once(
         usage_count = connection.execute(
             "SELECT COUNT(*) FROM usage_events"
         ).fetchone()[0]
+        rejection_count = connection.execute(
+            "SELECT COUNT(*) FROM rejection_events"
+        ).fetchone()[0]
 
     assert request_count == 1
     assert usage_count == 1
+    assert rejection_count == 1
 
 
 def test_in_flight_duplicate_returns_202_and_runs_simulator_once(
@@ -196,6 +204,10 @@ def test_in_flight_duplicate_returns_202_and_runs_simulator_once(
         usage_count = connection.execute(
             "SELECT COUNT(*) FROM usage_events"
         ).fetchone()[0]
+        rejection_count = connection.execute(
+            "SELECT COUNT(*) FROM rejection_events"
+        ).fetchone()[0]
 
     assert request_count == 1
     assert usage_count == 1
+    assert rejection_count == 0

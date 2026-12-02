@@ -4,6 +4,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
 import sqlite3
+from uuid import uuid4
 
 
 SCHEMA = """
@@ -51,6 +52,55 @@ BEFORE DELETE ON usage_events
 BEGIN
     SELECT RAISE(ABORT, 'usage_events are immutable');
 END;
+
+CREATE TABLE IF NOT EXISTS rejection_events (
+    rejection_id TEXT PRIMARY KEY,
+    occurred_at TEXT NOT NULL,
+    quota_day TEXT,
+    status_code INTEGER NOT NULL CHECK (status_code IN (422, 429)),
+    reason_code TEXT NOT NULL,
+    user_id TEXT,
+    client_key TEXT,
+    prompt_hash TEXT CHECK (
+        prompt_hash IS NULL OR length(prompt_hash) = 64
+    ),
+    daily_limit INTEGER CHECK (daily_limit IS NULL OR daily_limit >= 0),
+    consumed INTEGER CHECK (consumed IS NULL OR consumed >= 0),
+    CHECK (
+        (
+            status_code = 422
+            AND daily_limit IS NULL
+            AND consumed IS NULL
+        )
+        OR (
+            status_code = 429
+            AND user_id IS NOT NULL
+            AND client_key IS NOT NULL
+            AND prompt_hash IS NOT NULL
+            AND quota_day IS NOT NULL
+            AND daily_limit IS NOT NULL
+            AND consumed IS NOT NULL
+        )
+    )
+);
+
+CREATE INDEX IF NOT EXISTS idx_rejection_events_user_quota_day
+    ON rejection_events(user_id, quota_day);
+
+CREATE INDEX IF NOT EXISTS idx_rejection_events_status_code
+    ON rejection_events(status_code);
+
+CREATE TRIGGER IF NOT EXISTS rejection_events_reject_update
+BEFORE UPDATE ON rejection_events
+BEGIN
+    SELECT RAISE(ABORT, 'rejection_events are immutable');
+END;
+
+CREATE TRIGGER IF NOT EXISTS rejection_events_reject_delete
+BEFORE DELETE ON rejection_events
+BEGIN
+    SELECT RAISE(ABORT, 'rejection_events are immutable');
+END;
 """
 
 
@@ -97,6 +147,29 @@ class Database:
 
         with self.session() as connection:
             connection.executescript(SCHEMA)
+
+    def check_ready(self) -> None:
+        """Verify that every required table can be found without writing data."""
+
+        required_tables = {
+            "quota_days",
+            "requests",
+            "usage_events",
+            "rejection_events",
+        }
+        with self.session() as connection:
+            rows = connection.execute(
+                """
+                SELECT name
+                FROM sqlite_master
+                WHERE type = 'table'
+                  AND name IN (?, ?, ?, ?)
+                """,
+                tuple(sorted(required_tables)),
+            )
+            existing_tables = {row["name"] for row in rows}
+        if existing_tables != required_tables:
+            raise sqlite3.OperationalError("database schema is not ready")
 
     @staticmethod
     def get_or_create_quota_day(
@@ -189,6 +262,48 @@ class Database:
             """,
             (request_id, accepted_at),
         )
+
+    @staticmethod
+    def insert_rejection_event(
+        connection: sqlite3.Connection,
+        *,
+        occurred_at: str,
+        status_code: int,
+        reason_code: str,
+        quota_day: str | None = None,
+        user_id: str | None = None,
+        client_key: str | None = None,
+        prompt_hash: str | None = None,
+        daily_limit: int | None = None,
+        consumed: int | None = None,
+        rejection_id: str | None = None,
+    ) -> str:
+        """Append privacy-conscious evidence for a rejected submission."""
+
+        stored_rejection_id = rejection_id or str(uuid4())
+        connection.execute(
+            """
+            INSERT INTO rejection_events (
+                rejection_id, occurred_at, quota_day, status_code,
+                reason_code, user_id, client_key, prompt_hash,
+                daily_limit, consumed
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                stored_rejection_id,
+                occurred_at,
+                quota_day,
+                status_code,
+                reason_code,
+                user_id,
+                client_key,
+                prompt_hash,
+                daily_limit,
+                consumed,
+            ),
+        )
+        return stored_rejection_id
 
     @staticmethod
     def count_usage(

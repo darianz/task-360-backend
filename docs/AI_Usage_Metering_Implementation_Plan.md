@@ -16,7 +16,10 @@ FastAPI service backed by SQLite.
   simulation fails.
 - Idempotent request handling so retries do not consume additional credits or
   execute the simulator twice.
+- Append-only, privacy-conscious audit records for `422` and `429` AI
+  submission attempts.
 - An endpoint that reports current usage and remaining credits.
+- A readiness endpoint that verifies the required SQLite schema is queryable.
 - Automated tests for normal behavior, concurrency, failures, restarts and UTC
   quota rollover.
 - Automatic local database setup and one-command startup.
@@ -124,6 +127,23 @@ The request row may be updated only to save its execution outcome.
 Usage events are append-only. One event is the durable evidence for one charged
 request.
 
+### `rejection_events`
+
+- `rejection_id TEXT PRIMARY KEY`
+- `occurred_at TEXT NOT NULL`
+- `quota_day TEXT`
+- `status_code INTEGER NOT NULL CHECK (status_code IN (422, 429))`
+- `reason_code TEXT NOT NULL`
+- Optional `user_id`, `client_key`, and 64-character `prompt_hash`
+- Optional nonnegative `daily_limit` and `consumed`
+- Indexes on `(user_id, quota_day)` and `status_code`
+
+Rejection events are append-only and have update and delete guards. A `429`
+row contains the complete quota decision context. A `422` row leaves missing,
+blank, or untrusted values null and never stores limit or consumption. Neither
+status creates a request or usage event, reserves an idempotency key, or stores
+the raw prompt.
+
 ### SQLite connection policy
 
 Configure every connection with:
@@ -140,7 +160,10 @@ real locking behavior.
 
 Implement the admission decision in a `BEGIN IMMEDIATE` transaction:
 
-1. Validate the path user ID, `Idempotency-Key` header and nonblank prompt.
+1. Validate the path user ID, `Idempotency-Key` header and nonblank prompt. A
+   submission validation failure appends a sanitized `422` rejection event and
+   returns FastAPI's standard validation response. Audit failure must not
+   replace the `422`.
 2. Acquire the SQLite write transaction.
 3. Read the injectable UTC clock and calculate the quota day.
 4. Look up `(user_id, client_key)`.
@@ -149,8 +172,9 @@ Implement the admission decision in a `BEGIN IMMEDIATE` transaction:
 6. If it exists with a different prompt hash, return `409 Conflict`.
 7. Load or create the current `quota_days` snapshot.
 8. Count the user's usage events for that quota day.
-9. If consumption is at the limit, roll back and return `429 Too Many
-   Requests`.
+9. If consumption is at the limit, append a `429` rejection event in the same
+   transaction, commit it without a request or usage event, and return
+   `429 Too Many Requests`.
 10. Insert a request in `accepted` state and its usage event atomically.
 11. Commit before invoking the simulator.
 12. Run the simulator outside the database transaction.
@@ -178,8 +202,8 @@ Responses:
 | `200` | New or replayed successful request |
 | `202` | Matching request is accepted but does not yet have a terminal outcome |
 | `409` | The idempotency key was reused with different prompt content |
-| `422` | Missing key or invalid input |
-| `429` | A new request exceeds the user's daily quota |
+| `422` | Missing key or invalid input; audited separately without a charge |
+| `429` | A new request exceeds the user's daily quota; audited in the admission transaction without a charge |
 | `500` | The simulator failed; the accepted request remains charged |
 | `503` | Admission storage is unavailable; retry with the same key |
 
@@ -207,11 +231,24 @@ transaction. Return:
 Calculate `remaining` as `max(limit - consumed, 0)`. This endpoint never
 consumes a credit.
 
+### Check readiness
+
+`GET /health`
+
+Query `sqlite_master` for `quota_days`, `requests`, `usage_events`, and
+`rejection_events`. Return `200` with `status: "ok"` and `database: "ok"` only
+when all required tables exist. Return a sanitized `503` when SQLite cannot be
+queried or the schema is incomplete. The route is documented and never writes
+business data.
+
 ## 7. Failure handling
 
-- If validation fails, do not open an admission or charge the user.
-- If quota is exhausted, do not insert a request, write usage evidence or call
-  the simulator.
+- If validation fails, do not open an admission or charge the user. Attempt to
+  append one `422` rejection event, but preserve the validation response when
+  that audit write fails.
+- If quota is exhausted, append one `429` rejection event atomically with the
+  quota decision. Do not insert a request, write usage evidence or call the
+  simulator.
 - If either the request insert or usage-event insert fails, roll back both and
   do not call the simulator.
 - If SQLite is locked for more than one second or admission storage fails,
@@ -235,8 +272,10 @@ dependencies.
 - A valid request succeeds and consumes one credit.
 - The usage endpoint reports updated consumption and remaining credits.
 - A blank prompt or missing key returns `422` and consumes no credit.
-- A limit of zero rejects all new requests.
-- Requests beyond the limit return `429`.
+- Each `422` submission attempt creates one sanitized rejection event.
+- A limit of zero rejects all new requests and records the zero-limit policy in
+  a `429` rejection event.
+- Requests beyond the limit return `429` without reserving the rejected key.
 - Separate users have independent allowances.
 
 ### Idempotency tests
@@ -252,8 +291,9 @@ dependencies.
 ### Concurrency tests
 
 - With one credit remaining, two different requests racing through separate
-  connections produce exactly one admission and one `429`.
-- The race produces exactly one usage event and one simulator invocation.
+  connections produce exactly one admission and one audited `429`.
+- The race produces exactly one usage event, one rejection event, and one
+  simulator invocation.
 - Concurrent duplicates produce one admission, one charge and one simulator
   invocation.
 
@@ -265,6 +305,10 @@ dependencies.
 - A failed outcome update does not remove the usage evidence.
 - A stale accepted request becomes `outcome_unknown`.
 - Storage lock timeout maps to `503`.
+- Readiness returns `200` for a complete schema and a sanitized `503` when
+  storage is unavailable.
+- Rejection rows reject updates and deletes, and their status-specific
+  constraints are enforced.
 
 ### Time and configuration tests
 
@@ -363,21 +407,25 @@ working checkpoint. Do not continue until the current chunk's tests pass.
 
 1. Open SQLite connections with foreign keys, WAL, `synchronous=FULL` and a
    one-second busy timeout.
-2. Create `quota_days`, `requests` and `usage_events` exactly as specified in
-   the data model.
+2. Create `quota_days`, `requests`, `usage_events`, and `rejection_events`
+   exactly as specified in the data model.
 3. Add the unique `(user_id, client_key)` constraint and
-   `(user_id, quota_day)` index.
+   request and rejection lookup indexes.
 4. Make schema initialization idempotent so startup works for both new and
    existing database files.
 5. Add repository operations for quota-day snapshots, request lookup, usage
-   counts and outcome updates.
+   counts, outcome updates, rejection inserts, and readiness checks.
+6. Guard usage and rejection events against updates and deletes.
 
 **Focused tests:**
 
-- A fresh database creates all tables, constraints and indexes.
+- A fresh database creates all four tables, constraints, indexes, and
+  immutability triggers.
 - Foreign-key enforcement is active.
 - A second initialization leaves existing data intact.
 - Duplicate user/key pairs and duplicate usage events are rejected.
+- Rejection constraints reject malformed `422` and `429` rows.
+- Readiness fails before initialization and succeeds afterward.
 
 **Done when:** the database initializes automatically and one accepted request
 can be represented by one request row and one usage event.
@@ -430,25 +478,28 @@ can be represented by one request row and one usage event.
 **Steps:**
 
 1. Validate the user ID, `Idempotency-Key` and nonblank prompt before
-   admission.
+   admission, and append a sanitized `422` audit row on failure.
 2. Hash the exact UTF-8 prompt with SHA-256.
 3. Begin admission with `BEGIN IMMEDIATE` and read the UTC clock after the
    write lock is acquired.
 4. Check the user/key pair before checking quota.
 5. Snapshot the daily limit and count the user's usage events.
-6. Return `429` without inserts when the quota is exhausted.
+6. Append a `429` rejection row and return without request or usage inserts
+   when quota is exhausted.
 7. Insert the accepted request and usage event atomically, then commit.
 8. Ensure no simulator call can occur before a successful commit.
 
 **Focused tests:**
 
 - A valid admission creates one request and one usage event.
-- Blank input or a missing key returns `422` without a charge.
+- Blank input or a missing key returns `422` without a charge and with one
+  rejection row.
 - A limit of zero rejects every new request.
 - One user reaching quota does not affect another user.
 - If evidence insertion fails, the request insertion rolls back.
 - Two distinct requests racing for the final credit produce one admission,
-  one `429` and one usage event.
+  one `429`, one rejection event, and one usage event.
+- A quota-rejected key can be admitted on a later day with available capacity.
 
 **Done when:** concurrent requests cannot exceed the configured per-user
 allowance.
@@ -571,8 +622,8 @@ be charged twice or silently lose its billing evidence.
 1. Document prerequisites, setup, configuration and the one-command start
    instruction.
 2. Document test, Swagger and OpenAPI URLs.
-3. Explain charging, idempotency, SQLite's single-host limit and all deferred
-   production features.
+3. Explain charging, rejection auditing, idempotency, readiness, SQLite's
+   single-host limit and all deferred production features.
 4. Add the required short note explaining how AI tools were used.
 5. Run the complete suite against temporary SQLite files.
 6. Start the service from a fresh database and perform the A/A/B/C quota
