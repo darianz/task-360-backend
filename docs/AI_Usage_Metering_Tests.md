@@ -8,7 +8,7 @@ Run the suite from the repository root:
 uv run pytest -q
 ```
 
-There are 38 test functions. Two of them are parametrized, so pytest runs 42 cases. Every test uses an isolated temporary database unless it builds its own application against a temporary file.
+There are 39 test functions. Two of them are parametrized, so pytest runs 43 cases. Every test uses an isolated temporary database unless it builds its own application against a temporary file.
 
 ## Shared setup
 
@@ -29,6 +29,10 @@ Source: [tests/test_app.py](../tests/test_app.py)
 ### `test_swagger_and_openapi_are_available`
 
 Builds the application from the shared fixtures and inspects its routes and generated schema. It proves the interactive documentation and the machine-readable API description are part of the running service, and that the published examples match the API contract. `/docs` and `/openapi.json` are registered, and the schema title is `AI Usage Metering and Quota API`. The prompt example is `Say hello.`. The success example is request `r-001` in state `succeeded`, charged, with result `Hello!`. The usage example is `user-42` on 2026-12-02 with limit 10, consumed 1, and remaining 9. Both operations point their success responses at those component schemas.
+
+### `test_browser_utility_routes`
+
+Calls the browser-facing utility paths without following redirects. It proves the root URL redirects to `/docs` with `307`, `/favicon.ico` returns `204` with an empty body, and the unrelated Chromium DevTools probe `/json/version` remains a normal `404`. It also verifies that the root and favicon helpers stay out of the OpenAPI paths.
 
 ### `test_application_uses_injected_dependencies`
 

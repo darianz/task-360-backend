@@ -16,6 +16,7 @@ from fastapi import (
     Response,
     status,
 )
+from fastapi.responses import RedirectResponse
 
 from app.config import Settings, get_settings
 from app.database import Database
@@ -75,6 +76,22 @@ def create_app(
     application.state.clock = clock if clock is not None else utc_now
     application.state.simulator = app_simulator
     application.state.database = app_database
+
+    @application.get("/", include_in_schema=False)
+    def redirect_to_docs() -> RedirectResponse:
+        return RedirectResponse(
+            url="/docs",
+            status_code=status.HTTP_307_TEMPORARY_REDIRECT,
+        )
+
+    @application.get(
+        "/favicon.ico",
+        include_in_schema=False,
+        status_code=status.HTTP_204_NO_CONTENT,
+        response_class=Response,
+    )
+    def favicon() -> Response:
+        return Response(status_code=status.HTTP_204_NO_CONTENT)
 
     @application.post(
         "/users/{user_id}/requests",

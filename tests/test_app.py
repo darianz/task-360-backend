@@ -4,8 +4,9 @@ import asyncio
 from collections.abc import Callable
 from datetime import datetime
 
-import pytest
 from fastapi import FastAPI
+import httpx
+import pytest
 from pydantic import ValidationError
 
 from app.config import Settings
@@ -54,6 +55,38 @@ def test_swagger_and_openapi_are_available(app: FastAPI) -> None:
     assert usage_operation["responses"]["200"]["content"]["application/json"][
         "schema"
     ] == {"$ref": "#/components/schemas/UsageResponse"}
+
+
+def test_browser_utility_routes(app: FastAPI) -> None:
+    async def request_routes() -> tuple[
+        httpx.Response,
+        httpx.Response,
+        httpx.Response,
+    ]:
+        async with app.router.lifespan_context(app):
+            transport = httpx.ASGITransport(app=app)
+            async with httpx.AsyncClient(
+                transport=transport,
+                base_url="http://test",
+                follow_redirects=False,
+            ) as client:
+                return (
+                    await client.get("/"),
+                    await client.get("/favicon.ico"),
+                    await client.get("/json/version"),
+                )
+
+    root, favicon, devtools_probe = asyncio.run(request_routes())
+
+    assert root.status_code == 307
+    assert root.headers["location"] == "/docs"
+    assert favicon.status_code == 204
+    assert favicon.content == b""
+    assert devtools_probe.status_code == 404
+
+    schema_paths = app.openapi()["paths"]
+    assert "/" not in schema_paths
+    assert "/favicon.ico" not in schema_paths
 
 
 def test_application_uses_injected_dependencies(

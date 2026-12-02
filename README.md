@@ -69,10 +69,19 @@ This installs the locked Python packages and starts the API:
 uv run uvicorn app.main:app
 ```
 
-The service starts on `http://127.0.0.1:8000`. On first startup it creates the SQLite file and schema automatically.
+The service starts on the local IPv4 loopback interface. Both
+`http://127.0.0.1:8000` and `http://localhost:8000` reach it. Uvicorn logs the
+resolved client address, so a request made with `localhost` normally appears
+as `127.0.0.1` in the access log. On first startup the service creates the
+SQLite file and schema automatically.
 
 - Swagger UI: <http://127.0.0.1:8000/docs>
 - OpenAPI document: <http://127.0.0.1:8000/openapi.json>
+
+Opening the root URL redirects to Swagger UI. Browsers may also request
+`/favicon.ico`, which returns an empty successful response. A request to
+`/json/version` is a Chromium DevTools discovery probe rather than an API
+route, so its `404 Not Found` response is expected.
 
 ### 4. Run the tests
 
